@@ -1,0 +1,13 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'ru.vida.launcher'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'ru.vida.launcher'
+        minSdk 23
+        targetSdk 35
+        versionCode 8
+        versionName '0.8'
+    }
+}
