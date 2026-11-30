@@ -5,6 +5,11 @@ import android.app.AlertDialog;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
+import android.media.tv.TvContract;
+import android.media.tv.TvInputInfo;
+import android.media.tv.TvInputManager;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import java.io.*;
 import android.app.role.RoleManager;
 import android.content.*;
@@ -43,6 +48,33 @@ public final class MainActivity extends Activity {
     private final List<String> order = new ArrayList<>();
     private int tileSize;
     private static final int PICK_BACKGROUND = 20;
+    private static final int PICK_USB_FOLDER = 21;
+    private static final int READ_USB_VIDEOS = 22;
+    private static final int READ_UNINDEXED_USB = 23;
+    private final java.util.concurrent.ExecutorService usbScanner =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private Button usbSuggestion;
+    private LinearLayout deviceBar;
+    private TvInputManager tvInputs;
+    private String usbLibraryVolume;
+    private int usbScanGeneration;
+    private boolean showUsbLibraryAfterScan;
+    private final BroadcastReceiver storageEvents = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            updateDeviceBar();
+            scanUsbVideos(false);
+        }
+    };
+    private final TvInputManager.TvInputCallback inputEvents = new TvInputManager.TvInputCallback() {
+        @Override public void onInputAdded(String inputId) { updateDeviceBar(); }
+        @Override public void onInputRemoved(String inputId) { updateDeviceBar(); }
+        @Override public void onInputUpdated(String inputId) { updateDeviceBar(); }
+        @Override public void onInputStateChanged(String inputId, int state) { updateDeviceBar(); }
+    };
+    private static final String HISENSE_INPUT_PACKAGE = "com.hisense.tv.tiletransition";
+    private static final String HISENSE_SWITCH_INPUT = "com.jamdeo.tv.policy.SILO_SWITCH_EVENT";
+    private static final int HISENSE_HDMI_1 = 1281;
+    private static final int HISENSE_HDMI_4 = 1284;
     private String selectedPackage;
     private final int background = Color.rgb(20, 23, 28);
     private int accent;
@@ -76,6 +108,11 @@ public final class MainActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        usbSuggestion = new Button(this);
+        usbSuggestion.setSingleLine(true);
+        usbSuggestion.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        usbSuggestion.setVisibility(View.GONE);
+        header.addView(usbSuggestion, new LinearLayout.LayoutParams(0, -2, 1));
         ImageButton settings = new ImageButton(this);
         settings.setImageResource(R.drawable.ic_settings);
         settings.setColorFilter(textColor());
@@ -110,6 +147,13 @@ public final class MainActivity extends Activity {
         time.addView(date);
         header.addView(time);
         root.addView(header);
+        HorizontalScrollView deviceScroll = new HorizontalScrollView(this);
+        deviceScroll.setHorizontalScrollBarEnabled(false);
+        deviceBar = new LinearLayout(this);
+        deviceBar.setOrientation(LinearLayout.HORIZONTAL);
+        deviceScroll.addView(deviceBar, new FrameLayout.LayoutParams(-2, -2));
+        root.addView(deviceScroll, new LinearLayout.LayoutParams(-1, -2));
+        tvInputs = getSystemService(TvInputManager.class);
         grid = new GridLayout(this);
         grid.setPadding(dp(6), dp(12), dp(6), dp(12));
         appScroll = new ScrollView(this);
@@ -135,6 +179,339 @@ public final class MainActivity extends Activity {
         dateHandler.removeCallbacks(updateDate);
         updateDate.run();
         refreshApps();
+        updateDeviceBar();
+        scanUsbVideos(false);
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        IntentFilter filter = new IntentFilter(Intent.ACTION_MEDIA_MOUNTED);
+        filter.addAction(Intent.ACTION_MEDIA_UNMOUNTED);
+        filter.addAction(Intent.ACTION_MEDIA_EJECT);
+        filter.addAction(Intent.ACTION_MEDIA_REMOVED);
+        filter.addDataScheme("file");
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(storageEvents, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(storageEvents, filter);
+        if (tvInputs != null) tvInputs.registerCallback(inputEvents, dateHandler);
+    }
+
+    @Override protected void onStop() {
+        unregisterReceiver(storageEvents);
+        if (tvInputs != null) tvInputs.unregisterCallback(inputEvents);
+        super.onStop();
+    }
+
+    private void updateDeviceBar() {
+        if (deviceBar == null) return;
+        View focused = deviceBar.getFocusedChild();
+        Object previous = focused == null ? null : focused.getTag();
+        deviceBar.removeAllViews();
+        boolean foundDisk = false;
+        StorageManager storage = getSystemService(StorageManager.class);
+        if (storage != null && Build.VERSION.SDK_INT >= 24) {
+            for (StorageVolume volume : storage.getStorageVolumes()) {
+                String state = volume.getState();
+                if (!volume.isRemovable() || !(Environment.MEDIA_MOUNTED.equals(state)
+                        || Environment.MEDIA_MOUNTED_READ_ONLY.equals(state))) continue;
+                String id = Build.VERSION.SDK_INT >= 30 ? volume.getMediaStoreVolumeName() : volume.getUuid();
+                String label = volume.getDescription(this);
+                addDeviceButton("USB · " + label, "disk:" + id, () -> openUsbLibrary(id));
+                foundDisk = true;
+            }
+        }
+        if (!foundDisk) addDeviceButton("Видео с USB", "usb", () -> openUsbLibrary(null));
+
+        if (tvInputs != null) {
+            for (TvInputInfo input : tvInputs.getTvInputList()) {
+                if (!input.isPassthroughInput() || tvInputs.getInputState(input.getId())
+                        == TvInputManager.INPUT_STATE_DISCONNECTED) continue;
+                CharSequence label = input.loadCustomLabel(this);
+                if (label == null || label.length() == 0) label = input.loadLabel(this);
+                if (label == null || label.length() == 0) label = input.getType() == TvInputInfo.TYPE_HDMI ? "HDMI" : "Видеовход";
+                addDeviceButton(label, input.getId(), () -> openTvInput(input));
+            }
+        }
+        if (hasHisenseDirectInput()) addDeviceButton("HDMI", "inputs", this::openHisenseHdmi);
+        for (int i = 0; previous != null && i < deviceBar.getChildCount(); i++) {
+            View button = deviceBar.getChildAt(i);
+            if (previous.equals(button.getTag())) {
+                button.requestFocus();
+                break;
+            }
+        }
+    }
+
+    private void addDeviceButton(CharSequence label, String id, Runnable action) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setTag(id);
+        button.setSingleLine(true);
+        button.setAllCaps(false);
+        button.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        button.setMaxWidth(dp(240));
+        button.setOnClickListener(view -> action.run());
+        deviceBar.addView(button, new LinearLayout.LayoutParams(-2, dp(46)));
+    }
+
+    private Intent hisenseInputIntent() {
+        return new Intent(HISENSE_SWITCH_INPUT).setPackage(HISENSE_INPUT_PACKAGE);
+    }
+
+    private boolean hasHisenseDirectInput() {
+        for (ResolveInfo resolved : getPackageManager().queryBroadcastReceivers(hisenseInputIntent(), 0)) {
+            ActivityInfo receiver = resolved.activityInfo;
+            if (receiver != null && receiver.exported && (receiver.permission == null
+                    || checkSelfPermission(receiver.permission) == PackageManager.PERMISSION_GRANTED)) return true;
+        }
+        return false;
+    }
+
+    private void openHisenseHdmi() {
+        new Thread(() -> {
+            int input = preferences.getInt("lastHdmi", HISENSE_HDMI_1);
+            try {
+                java.lang.Process helper = new ProcessBuilder("/system/bin/getprop", "persist.sys.last_source").start();
+                try (BufferedReader output = new BufferedReader(new InputStreamReader(helper.getInputStream()))) {
+                    String value = output.readLine();
+                    if (value != null) {
+                        int last = Integer.parseInt(value.trim());
+                        if (last >= HISENSE_HDMI_1 && last <= HISENSE_HDMI_4) input = last;
+                    }
+                } finally {
+                    helper.destroy();
+                }
+            } catch (IOException | NumberFormatException ignored) {
+                // Other firmware builds may hide this property from apps.
+            }
+            int target = input;
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                try {
+                    sendOrderedBroadcast(hisenseInputIntent()
+                            .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                            .putExtra("silo_input_src_id", target), null);
+                    preferences.edit().putInt("lastHdmi", target).apply();
+                } catch (SecurityException unavailable) {
+                    showInputsUnavailable();
+                }
+            });
+        }, "vidaa-hdmi").start();
+    }
+
+    private void openTvInput(TvInputInfo input) {
+        Intent intent = new Intent(Intent.ACTION_VIEW, TvContract.buildChannelUriForPassthroughInput(input.getId()));
+        try {
+            startActivity(intent);
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            if (input.getType() == TvInputInfo.TYPE_HDMI && hasHisenseDirectInput()) openHisenseHdmi();
+            else showInputsUnavailable();
+        }
+    }
+
+    private void showInputsUnavailable() {
+        Toast.makeText(this, "Откройте меню источников кнопкой Input на пульте", Toast.LENGTH_LONG).show();
+    }
+
+    private String usbPermission() {
+        return Build.VERSION.SDK_INT >= 33 ? android.Manifest.permission.READ_MEDIA_VIDEO
+                : android.Manifest.permission.READ_EXTERNAL_STORAGE;
+    }
+
+    private void openUsbLibrary(String volume) {
+        usbLibraryVolume = volume;
+        String folder = UsbVideos.state(this).getString("folder", null);
+        if (Build.VERSION.SDK_INT >= 29
+                && (folder == null || (volume != null && !UsbVideos.belongsTo(Uri.parse(folder), volume)))
+                && checkSelfPermission(usbPermission()) != PackageManager.PERMISSION_GRANTED) {
+            new AlertDialog.Builder(this).setTitle("Видео с USB")
+                    .setItems(new String[]{"Найти видео на диске", "Выбрать папку"}, (dialog, which) -> {
+                        if (which == 0) requestPermissions(new String[]{usbPermission()}, READ_USB_VIDEOS);
+                        else pickUsbFolder();
+                    }).show();
+        } else {
+            scanUsbVideos(true);
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request != READ_USB_VIDEOS) return;
+        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+            scanUsbVideos(true);
+        } else {
+            new AlertDialog.Builder(this).setMessage("Можно открыть видео, выбрав папку на диске.")
+                    .setPositiveButton("Выбрать папку", (dialog, which) -> pickUsbFolder())
+                    .setNegativeButton("Закрыть", null).show();
+        }
+    }
+
+    private void pickUsbFolder() {
+        if (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()) {
+            StorageManager storage = getSystemService(StorageManager.class);
+            List<File> roots = new ArrayList<>();
+            List<String> labels = new ArrayList<>();
+            if (storage != null) {
+                for (StorageVolume volume : storage.getStorageVolumes()) {
+                    File root = volume.getDirectory();
+                    if (!volume.isRemovable() || root == null) continue;
+                    String id = volume.getMediaStoreVolumeName();
+                    if (usbLibraryVolume != null && (usbLibraryVolume.equalsIgnoreCase(root.getName())
+                            || usbLibraryVolume.equalsIgnoreCase(id))) {
+                        browseUsbFolder(root, root, volume.getDescription(this));
+                        return;
+                    }
+                    roots.add(root);
+                    labels.add(volume.getDescription(this));
+                }
+            }
+            if (roots.size() == 1) {
+                browseUsbFolder(roots.get(0), roots.get(0), labels.get(0));
+                return;
+            }
+            if (!roots.isEmpty()) {
+                new AlertDialog.Builder(this).setTitle("Выбрать диск")
+                        .setItems(labels.toArray(new String[0]), (dialog, index) ->
+                                browseUsbFolder(roots.get(index), roots.get(index), labels.get(index)))
+                        .setNegativeButton("Закрыть", null).show();
+                return;
+            }
+        }
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(picker, PICK_USB_FOLDER);
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                requestUnindexedUsbAccess();
+            } else {
+                Toast.makeText(this, "Подключите USB-диск и повторите выбор папки", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void browseUsbFolder(File root, File directory, String diskName) {
+        usbScanner.execute(() -> {
+            File[] children = UsbVideos.folders(root, directory);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                boolean atRoot = directory.equals(root);
+                String relative = atRoot ? "" : directory.getPath().substring(root.getPath().length() + 1);
+                String[] labels = new String[children.length];
+                for (int i = 0; i < children.length; i++) labels[i] = children[i].getName();
+                AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                        .setTitle(atRoot ? diskName : diskName + " / " + relative)
+                        .setPositiveButton("Выбрать эту папку", (d, which) -> {
+                            usbLibraryVolume = root.getName();
+                            UsbVideos.state(this).edit()
+                                    .putString(UsbVideos.folderKey(usbLibraryVolume), relative).apply();
+                            scanUsbVideos(true);
+                        })
+                        .setNegativeButton("Закрыть", null);
+                if (children.length == 0) dialog.setMessage("Подпапок нет");
+                else dialog.setItems(labels, (d, index) -> browseUsbFolder(root, children[index], diskName));
+                if (!atRoot) dialog.setNeutralButton("Выше",
+                        (d, which) -> browseUsbFolder(root, directory.getParentFile(), diskName));
+                dialog.show();
+            });
+        });
+    }
+
+    private void scanUsbVideos(boolean showLibrary) {
+        showUsbLibraryAfterScan |= showLibrary;
+        int generation = ++usbScanGeneration;
+        usbScanner.execute(() -> {
+            List<UsbVideos.Video> videos;
+            try { videos = UsbVideos.scan(this); }
+            catch (RuntimeException unavailable) { videos = Collections.emptyList(); }
+            List<UsbVideos.Video> result = videos;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || generation != usbScanGeneration) return;
+                updateUsbSuggestion(result);
+                if (showUsbLibraryAfterScan) {
+                    showUsbLibraryAfterScan = false;
+                    List<UsbVideos.Video> selected = result;
+                    if (usbLibraryVolume != null) {
+                        selected = new ArrayList<>();
+                        String folder = UsbVideos.state(this).getString(UsbVideos.folderKey(usbLibraryVolume), "");
+                        for (UsbVideos.Video video : result) {
+                            if (UsbVideos.belongsTo(video.uri, usbLibraryVolume)
+                                    && UsbVideos.isInFolder(video, usbLibraryVolume, folder)) selected.add(video);
+                        }
+                    }
+                    showUsbVideos(selected);
+                }
+            });
+        });
+    }
+
+    private void updateUsbSuggestion(List<UsbVideos.Video> videos) {
+        usbSuggestion.setVisibility(View.GONE);
+        SharedPreferences state = UsbVideos.state(this);
+        String last = state.getString("last", "");
+        for (int i = 0; i < videos.size(); i++) {
+            UsbVideos.Video previous = videos.get(i);
+            if (!last.equals(previous.uri.toString())) continue;
+            if (!state.getBoolean("done:" + last, false)) {
+                showUsbSuggestion("Продолжить", previous);
+            } else if (i + 1 < videos.size() && previous.folder.equals(videos.get(i + 1).folder)) {
+                showUsbSuggestion("Следующее видео", videos.get(i + 1));
+            }
+            return;
+        }
+    }
+
+    private void showUsbSuggestion(String label, UsbVideos.Video entry) {
+        usbSuggestion.setText(label + " · " + entry.name);
+        usbSuggestion.setOnClickListener(v -> playUsbVideo(entry));
+        usbSuggestion.setVisibility(View.VISIBLE);
+    }
+
+    private void showUsbVideos(List<UsbVideos.Video> videos) {
+        String folder = usbLibraryVolume == null ? "" :
+                UsbVideos.state(this).getString(UsbVideos.folderKey(usbLibraryVolume), "");
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                .setTitle(folder.isEmpty() ? "Видео с USB" : "Видео с USB · " + folder)
+                .setNeutralButton("Выбрать папку", (d, which) -> pickUsbFolder())
+                .setNegativeButton("Закрыть", null);
+        if (videos.isEmpty()) {
+            dialog.setMessage("Видео не найдены. Проверьте, что диск подключён, или выберите папку на нём.");
+            if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
+                dialog.setMessage("Android не добавил видео с этого диска в медиатеку. "
+                                + "Чтобы искать файлы напрямую на USB, разрешите доступ в настройках Android.")
+                        .setPositiveButton("Доступ к USB", (d, which) -> requestUnindexedUsbAccess());
+            }
+        } else {
+            SharedPreferences state = UsbVideos.state(this);
+            String[] labels = new String[videos.size()];
+            for (int i = 0; i < videos.size(); i++) {
+                UsbVideos.Video entry = videos.get(i);
+                String key = entry.uri.toString();
+                int position = state.getInt("position:" + key, 0) / 1000;
+                labels[i] = entry.name + (position > 0 ? String.format(Locale.ROOT, " · %d:%02d",
+                        position / 60, position % 60) : state.getBoolean("done:" + key, false) ? " · Просмотрено" : "");
+            }
+            dialog.setItems(labels, (d, index) -> playUsbVideo(videos.get(index)));
+        }
+        dialog.show();
+    }
+
+    private void requestUnindexedUsbAccess() {
+        Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.fromParts("package", getPackageName(), null));
+        try {
+            startActivityForResult(intent, READ_UNINDEXED_USB);
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            Toast.makeText(this, "На проекторе недоступна настройка доступа к файлам", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void playUsbVideo(UsbVideos.Video entry) {
+        startActivity(new Intent(this, UsbPlayerActivity.class).setData(entry.uri));
+    }
+
+    @Override protected void onDestroy() {
+        usbScanner.shutdownNow();
+        super.onDestroy();
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
@@ -300,7 +677,8 @@ public final class MainActivity extends Activity {
     private void showSettings() {
         new AlertDialog.Builder(this).setTitle("Настройки лаунчера")
                 .setItems(new String[]{"Размер плиток", "Фон", "Скрытые приложения",
-                        "Домашний экран", "Настройки проектора", "Изображения на плитках", "Прозрачность белого фона", "Тема оформления"}, (dialog, which) -> {
+                        "Домашний экран", "Настройки проектора", "Изображения на плитках",
+                        "Прозрачность белого фона", "Тема оформления", "Отладка ADB"}, (dialog, which) -> {
                     switch (which) {
                         case 0:
                             new AlertDialog.Builder(this).setTitle("Размер плиток")
@@ -346,6 +724,7 @@ public final class MainActivity extends Activity {
                                                 recreate();
                                             }).show();
                             break;
+                        case 8: showAdbSettings(); break;
                     }
                 }).show();
     }
@@ -423,6 +802,22 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == READ_UNINDEXED_USB) {
+            if (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()) scanUsbVideos(true);
+            return;
+        }
+        if (request == PICK_USB_FOLDER && result == RESULT_OK && data != null && data.getData() != null) {
+            try {
+                Uri folder = data.getData();
+                getContentResolver().takePersistableUriPermission(folder, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                UsbVideos.state(this).edit().putString("folder", folder.toString()).apply();
+                usbLibraryVolume = null;
+                scanUsbVideos(true);
+            } catch (SecurityException unavailable) {
+                Toast.makeText(this, "Android не предоставил доступ к папке", Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
         if (request != PICK_BACKGROUND || result != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         File temporary = new File(getFilesDir(), "wallpaper.tmp");
@@ -497,6 +892,24 @@ public final class MainActivity extends Activity {
             }
         }
         open(new Intent(Settings.ACTION_HOME_SETTINGS));
+    }
+
+    private void showAdbSettings() {
+        new AlertDialog.Builder(this).setTitle("Отладка ADB")
+                .setMessage("В параметрах разработчика найдите «Отладка по USB» или «Беспроводная отладка». "
+                        + "Если параметры скрыты, откройте «О системе» и нажмите OK семь раз на номере сборки.")
+                .setPositiveButton("Для разработчиков", (dialog, which) -> openDeveloperSettings())
+                .setNeutralButton("О системе", (dialog, which) -> open(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS)))
+                .setNegativeButton("Закрыть", null).show();
+    }
+
+    private void openDeveloperSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            open(new Intent().setClassName("com.android.tv.settings",
+                    "com.android.tv.settings.system.development.DevelopmentActivity"));
+        }
     }
 
     private boolean open(Intent intent) {
