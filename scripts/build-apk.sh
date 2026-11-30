@@ -4,14 +4,14 @@ cd "$(dirname "$0")/.."
 sdk="${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}"
 jdk="${VIDA_JDK:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}"
 build_tools="$sdk/build-tools/36.0.0"
-platform="$sdk/platforms/android-35/android.jar"
+platform="${VIDA_ANDROID_JAR:-$sdk/platforms/android-35/android.jar}"
 work="app/build/manual"
-output="app/build/outputs/apk/debug/vida-launcher-0.17.apk"
+output="app/build/outputs/apk/debug/vida-launcher-0.18.apk"
 mkdir -p "$work/generated" "$work/classes" "$work/dex" "$(dirname "$output")"
 python3 - <<'PY'
 from pathlib import Path
 source = Path('app/src/main/AndroidManifest.xml').read_text()
-source = source.replace('<manifest ', '<manifest package="ru.vida.launcher" android:versionCode="17" android:versionName="0.17" ', 1)
+source = source.replace('<manifest ', '<manifest package="ru.vida.launcher" android:versionCode="18" android:versionName="0.18" ', 1)
 source = source.replace('<application ', '<uses-sdk android:minSdkVersion="23" android:targetSdkVersion="35"/><application android:debuggable="true" ', 1)
 Path('app/build/manual/AndroidManifest.xml').write_text(source)
 PY

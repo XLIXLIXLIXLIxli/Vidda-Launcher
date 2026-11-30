@@ -57,6 +57,7 @@ public final class UsbPlayerActivity extends Activity {
             mediaPlayer = player;
             preferRussianAudio(player);
             int duration = player.getDuration();
+            if (duration > 0) state.edit().putInt("duration:" + key, duration).apply();
             if (restorePosition > 0 && (duration <= 0 || restorePosition < duration)) {
                 player.setOnSeekCompleteListener(seeker -> {
                     seeker.setOnSeekCompleteListener(null);

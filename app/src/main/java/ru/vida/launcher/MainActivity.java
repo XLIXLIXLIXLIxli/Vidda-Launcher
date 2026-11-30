@@ -25,22 +25,28 @@ import java.util.*;
 
 public final class MainActivity extends Activity {
     private final List<ResolveInfo> apps = new ArrayList<>();
-    private TextView date;
+    private TextView sceneDate;
+    private Ui ui;
+    private SceneView sceneView;
+    private VideoBackground video;
+    private View overlay;
+    private ScrollView pageScroll;
+    private FrameLayout scenePage;
+    private View sceneFocus;
+    private Scene currentScene;
+    private Scene sceneOverride;
+    private long overrideUntil;
+    private List<UsbVideos.Video> usbVideos = Collections.emptyList();
     private boolean darkTheme;
     private final Handler dateHandler = new Handler(Looper.getMainLooper());
     private final Runnable updateDate = new Runnable() {
         @Override public void run() {
-            if (darkTheme != shouldUseDarkTheme()) {
-                recreate();
-                return;
-            }
-            date.setText(new java.text.SimpleDateFormat("EEE, d MMMM", new Locale("ru"))
-                    .format(new Date()));
-            dateHandler.postDelayed(this, 1000);
+            if (pickScene() != currentScene) renderScene();
+            else SceneView.updateDate(sceneDate);
+            dateHandler.postDelayed(this, 30000);
         }
     };
     private GridLayout grid;
-    private ScrollView appScroll;
     private SharedPreferences preferences;
     private ImageView wallpaper;
     private FrameLayout surface;
@@ -53,23 +59,21 @@ public final class MainActivity extends Activity {
     private static final int READ_UNINDEXED_USB = 23;
     private final java.util.concurrent.ExecutorService usbScanner =
             java.util.concurrent.Executors.newSingleThreadExecutor();
-    private Button usbSuggestion;
-    private LinearLayout deviceBar;
     private TvInputManager tvInputs;
     private String usbLibraryVolume;
     private int usbScanGeneration;
     private boolean showUsbLibraryAfterScan;
     private final BroadcastReceiver storageEvents = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            updateDeviceBar();
+            if (currentScene == Scene.DAY) renderScene();
             scanUsbVideos(false);
         }
     };
     private final TvInputManager.TvInputCallback inputEvents = new TvInputManager.TvInputCallback() {
-        @Override public void onInputAdded(String inputId) { updateDeviceBar(); }
-        @Override public void onInputRemoved(String inputId) { updateDeviceBar(); }
-        @Override public void onInputUpdated(String inputId) { updateDeviceBar(); }
-        @Override public void onInputStateChanged(String inputId, int state) { updateDeviceBar(); }
+        @Override public void onInputAdded(String inputId) {}
+        @Override public void onInputRemoved(String inputId) {}
+        @Override public void onInputUpdated(String inputId) {}
+        @Override public void onInputStateChanged(String inputId, int state) {}
     };
     private static final String HISENSE_INPUT_PACKAGE = "com.hisense.tv.tiletransition";
     private static final String HISENSE_SWITCH_INPUT = "com.jamdeo.tv.policy.SILO_SWITCH_EVENT";
@@ -84,7 +88,7 @@ public final class MainActivity extends Activity {
         darkTheme = shouldUseDarkTheme();
         setTheme(darkTheme ? R.style.AppTheme : R.style.LightTheme);
         super.onCreate(state);
-        accent = darkTheme ? Color.rgb(245, 206, 145) : 0xff825300;
+        accent = Ui.LAVENDER;
         hidden.addAll(preferences.getStringSet("hidden", Collections.emptySet()));
         String savedOrder = preferences.getString("order", "");
         if (!savedOrder.isEmpty()) order.addAll(Arrays.asList(savedOrder.split(",")));
@@ -93,73 +97,59 @@ public final class MainActivity extends Activity {
         getWindow().getDecorView().setSystemUiVisibility(
                 View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                 | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(32), dp(10), dp(32), dp(12));
+        ui = new Ui(this);
+        sceneView = new SceneView(this, ui, new SceneView.Host() {
+            @Override public void openHdmi() { MainActivity.this.openHdmi(); }
+            @Override public void openAllApps() { showAllApps(); }
+            @Override public void openSettings() { showSettings(); }
+        });
         surface = new FrameLayout(this);
+        surface.setBackgroundColor(Ui.NIGHT);
+        video = new VideoBackground(this, R.raw.snow_night);
+        surface.addView(video, new FrameLayout.LayoutParams(-1, -1));
         wallpaper = new ImageView(this);
         wallpaper.setScaleType(ImageView.ScaleType.CENTER_CROP);
         surface.addView(wallpaper, new FrameLayout.LayoutParams(-1, -1));
-        View shade = new View(this);
-        shade.setBackgroundColor(darkTheme ? 0x55000000 : 0x99ffffff);
-        surface.addView(shade, new FrameLayout.LayoutParams(-1, -1));
-        surface.addView(root, new FrameLayout.LayoutParams(-1, -1));
-        applyBackground();
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        usbSuggestion = new Button(this);
-        usbSuggestion.setSingleLine(true);
-        usbSuggestion.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        usbSuggestion.setVisibility(View.GONE);
-        header.addView(usbSuggestion, new LinearLayout.LayoutParams(0, -2, 1));
-        ImageButton settings = new ImageButton(this);
-        settings.setImageResource(R.drawable.ic_settings);
-        settings.setColorFilter(textColor());
-        settings.setScaleType(ImageView.ScaleType.CENTER);
-        settings.setPadding(dp(10), dp(10), dp(10), dp(10));
-        settings.setContentDescription("Настройки");
-        android.graphics.drawable.StateListDrawable settingsStates =
-                new android.graphics.drawable.StateListDrawable();
-        GradientDrawable settingsFocus = new GradientDrawable();
-        settingsFocus.setColor(Color.TRANSPARENT);
-        settingsFocus.setCornerRadius(dp(12));
-        settingsFocus.setStroke(dp(2), accent);
-        settingsStates.addState(new int[]{android.R.attr.state_focused}, settingsFocus);
-        settingsStates.addState(new int[]{android.R.attr.state_pressed}, settingsFocus);
-        settingsStates.addState(new int[]{}, new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
-        settings.setBackground(settingsStates);
-        settings.setOnClickListener(v -> showSettings());
-        header.addView(settings, new LinearLayout.LayoutParams(dp(44), dp(44)));
-        LinearLayout time = new LinearLayout(this);
-        time.setOrientation(LinearLayout.VERTICAL);
-        time.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        time.setPadding(dp(10), 0, 0, 0);
-        TextClock clock = new TextClock(this);
-        clock.setFormat12Hour("HH:mm");
-        clock.setFormat24Hour("HH:mm");
-        clock.setTextSize(20);
-        clock.setTextColor(textColor());
-        time.addView(clock);
-        date = new TextView(this);
-        date.setTextSize(12);
-        date.setTextColor(darkTheme ? Color.LTGRAY : 0xff4a505a);
-        time.addView(date);
-        header.addView(time);
-        root.addView(header);
-        HorizontalScrollView deviceScroll = new HorizontalScrollView(this);
-        deviceScroll.setHorizontalScrollBarEnabled(false);
-        deviceBar = new LinearLayout(this);
-        deviceBar.setOrientation(LinearLayout.HORIZONTAL);
-        deviceScroll.addView(deviceBar, new FrameLayout.LayoutParams(-2, -2));
-        root.addView(deviceScroll, new LinearLayout.LayoutParams(-1, -2));
-        tvInputs = getSystemService(TvInputManager.class);
+        overlay = new View(this);
+        surface.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
+
+        int screenHeight = getResources().getDisplayMetrics().heightPixels;
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        scenePage = new FrameLayout(this);
+        scenePage.setClipChildren(false);
+        page.addView(scenePage, new LinearLayout.LayoutParams(-1, screenHeight));
+        LinearLayout appsSection = new LinearLayout(this);
+        appsSection.setOrientation(LinearLayout.VERTICAL);
+        appsSection.setBackgroundColor(0xCC0C0820);
+        appsSection.setPadding(ui.px(56), ui.px(40), ui.px(56), ui.px(48));
+        LinearLayout appsHeader = new LinearLayout(this);
+        appsHeader.setGravity(Gravity.CENTER_VERTICAL);
+        appsHeader.addView(ui.line("Все приложения", 28, Ui.EXTRABOLD, Ui.INK),
+                new LinearLayout.LayoutParams(0, -2, 1));
+        ImageView up = new ImageView(this);
+        up.setImageResource(R.drawable.ic_arrow_up);
+        up.setColorFilter(Ui.MUTED);
+        appsHeader.addView(up, new LinearLayout.LayoutParams(ui.px(24), ui.px(24)));
+        appsHeader.addView(ui.line("на первом ряду — назад к сцене", 15, Ui.REGULAR, Ui.MUTED));
+        appsSection.addView(appsHeader);
         grid = new GridLayout(this);
-        grid.setPadding(dp(6), dp(12), dp(6), dp(12));
-        appScroll = new ScrollView(this);
-        appScroll.setClipToPadding(false);
-        appScroll.addView(grid, new ScrollView.LayoutParams(-1, -2));
-        root.addView(appScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        grid.setPadding(0, ui.px(24), 0, 0);
+        grid.setClipChildren(false);
+        appsSection.addView(grid, new LinearLayout.LayoutParams(-1, -2));
+        page.addView(appsSection, new LinearLayout.LayoutParams(-1, -2));
+        page.setMinimumHeight(screenHeight);
+        pageScroll = new ScrollView(this);
+        pageScroll.setVerticalScrollBarEnabled(false);
+        pageScroll.setFillViewport(true);
+        pageScroll.addView(page, new ScrollView.LayoutParams(-1, -2));
+        surface.addView(pageScroll, new FrameLayout.LayoutParams(-1, -1));
+        pageScroll.getViewTreeObserver().addOnGlobalFocusChangeListener((before, now) -> {
+            // Run after ScrollView has scrolled the focused card into view, so the scene shows whole.
+            if (now != null && isInside(now, scenePage)) pageScroll.post(() -> pageScroll.smoothScrollTo(0, 0));
+        });
+        tvInputs = getSystemService(TvInputManager.class);
+        applyBackground();
         setContentView(surface);
 
         if (!preferences.getBoolean("homePromptSeen", false) && !isHome()) {
@@ -179,8 +169,10 @@ public final class MainActivity extends Activity {
         dateHandler.removeCallbacks(updateDate);
         updateDate.run();
         refreshApps();
-        updateDeviceBar();
+        renderScene();
+        focusScene();
         scanUsbVideos(false);
+        if (preferences.getInt("backgroundMode", 0) == 0) video.play();
     }
 
     @Override protected void onStart() {
@@ -196,61 +188,40 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        video.release();
         unregisterReceiver(storageEvents);
         if (tvInputs != null) tvInputs.unregisterCallback(inputEvents);
         super.onStop();
     }
 
-    private void updateDeviceBar() {
-        if (deviceBar == null) return;
-        View focused = deviceBar.getFocusedChild();
-        Object previous = focused == null ? null : focused.getTag();
-        deviceBar.removeAllViews();
-        boolean foundDisk = false;
-        StorageManager storage = getSystemService(StorageManager.class);
-        if (storage != null && Build.VERSION.SDK_INT >= 24) {
-            for (StorageVolume volume : storage.getStorageVolumes()) {
-                String state = volume.getState();
-                if (!volume.isRemovable() || !(Environment.MEDIA_MOUNTED.equals(state)
-                        || Environment.MEDIA_MOUNTED_READ_ONLY.equals(state))) continue;
-                String id = Build.VERSION.SDK_INT >= 30 ? volume.getMediaStoreVolumeName() : volume.getUuid();
-                String label = volume.getDescription(this);
-                addDeviceButton("USB · " + label, "disk:" + id, () -> openUsbLibrary(id));
-                foundDisk = true;
-            }
-        }
-        if (!foundDisk) addDeviceButton("Видео с USB", "usb", () -> openUsbLibrary(null));
-
+    /** HDMI button of the top bar: the only input switches at once, several open a chooser. */
+    private void openHdmi() {
+        List<TvInputInfo> inputs = new ArrayList<>();
         if (tvInputs != null) {
             for (TvInputInfo input : tvInputs.getTvInputList()) {
-                if (!input.isPassthroughInput() || tvInputs.getInputState(input.getId())
-                        == TvInputManager.INPUT_STATE_DISCONNECTED) continue;
-                CharSequence label = input.loadCustomLabel(this);
-                if (label == null || label.length() == 0) label = input.loadLabel(this);
-                if (label == null || label.length() == 0) label = input.getType() == TvInputInfo.TYPE_HDMI ? "HDMI" : "Видеовход";
-                addDeviceButton(label, input.getId(), () -> openTvInput(input));
+                if (input.isPassthroughInput() && tvInputs.getInputState(input.getId())
+                        != TvInputManager.INPUT_STATE_DISCONNECTED) inputs.add(input);
             }
         }
-        if (hasHisenseDirectInput()) addDeviceButton("HDMI", "inputs", this::openHisenseHdmi);
-        for (int i = 0; previous != null && i < deviceBar.getChildCount(); i++) {
-            View button = deviceBar.getChildAt(i);
-            if (previous.equals(button.getTag())) {
-                button.requestFocus();
-                break;
-            }
+        if (inputs.isEmpty()) {
+            if (hasHisenseDirectInput()) openHisenseHdmi();
+            else showInputsUnavailable();
+            return;
         }
-    }
-
-    private void addDeviceButton(CharSequence label, String id, Runnable action) {
-        Button button = new Button(this);
-        button.setText(label);
-        button.setTag(id);
-        button.setSingleLine(true);
-        button.setAllCaps(false);
-        button.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        button.setMaxWidth(dp(240));
-        button.setOnClickListener(view -> action.run());
-        deviceBar.addView(button, new LinearLayout.LayoutParams(-2, dp(46)));
+        if (inputs.size() == 1) {
+            openTvInput(inputs.get(0));
+            return;
+        }
+        String[] labels = new String[inputs.size()];
+        for (int i = 0; i < inputs.size(); i++) {
+            TvInputInfo input = inputs.get(i);
+            CharSequence label = input.loadCustomLabel(this);
+            if (label == null || label.length() == 0) label = input.loadLabel(this);
+            if (label == null || label.length() == 0) label = input.getType() == TvInputInfo.TYPE_HDMI ? "HDMI" : "Видеовход";
+            labels[i] = label.toString();
+        }
+        new AlertDialog.Builder(this).setTitle("Источник")
+                .setItems(labels, (dialog, which) -> openTvInput(inputs.get(which))).show();
     }
 
     private Intent hisenseInputIntent() {
@@ -445,25 +416,270 @@ public final class MainActivity extends Activity {
     }
 
     private void updateUsbSuggestion(List<UsbVideos.Video> videos) {
-        usbSuggestion.setVisibility(View.GONE);
-        SharedPreferences state = UsbVideos.state(this);
-        String last = state.getString("last", "");
-        for (int i = 0; i < videos.size(); i++) {
-            UsbVideos.Video previous = videos.get(i);
-            if (!last.equals(previous.uri.toString())) continue;
-            if (!state.getBoolean("done:" + last, false)) {
-                showUsbSuggestion("Продолжить", previous);
-            } else if (i + 1 < videos.size() && previous.folder.equals(videos.get(i + 1).folder)) {
-                showUsbSuggestion("Следующее видео", videos.get(i + 1));
-            }
-            return;
-        }
+        usbVideos = videos;
+        if (currentScene == Scene.MORNING || pickScene() != currentScene) renderScene();
     }
 
-    private void showUsbSuggestion(String label, UsbVideos.Video entry) {
-        usbSuggestion.setText(label + " · " + entry.name);
-        usbSuggestion.setOnClickListener(v -> playUsbVideo(entry));
-        usbSuggestion.setVisibility(View.VISIBLE);
+    // ---- Scenes ----
+
+    private Scene pickScene() {
+        if (sceneOverride != null && System.currentTimeMillis() < overrideUntil) return sceneOverride;
+        sceneOverride = null;
+        Scene scene = Scene.scheduled(preferences);
+        return scene == Scene.MORNING && morning() == null ? Scene.DAY : scene;
+    }
+
+    private void renderScene() {
+        if (scenePage == null) return;
+        boolean hadFocus = sceneFocus == null || isInside(getCurrentFocus(), scenePage);
+        currentScene = pickScene();
+        SceneView.Page page;
+        if (currentScene == Scene.MORNING) {
+            page = sceneView.morning(morning());
+        } else if (currentScene == Scene.DAY) {
+            page = sceneView.day(dayCards());
+        } else {
+            AnimeProgress anime = AnimeProgress.read(this);
+            page = sceneView.evening(eveningCards(anime), anime == null);
+        }
+        scenePage.removeAllViews();
+        scenePage.addView(page.root, new FrameLayout.LayoutParams(-1, -1));
+        overlay.setBackground(sceneView.overlay(currentScene));
+        sceneDate = page.date;
+        sceneFocus = page.focus;
+        if (hadFocus && sceneFocus != null) focusScene();
+        limitEveningVolume();
+    }
+
+    private void focusScene() {
+        if (sceneFocus == null) return;
+        sceneFocus.requestFocus();
+        pageScroll.scrollTo(0, 0);
+    }
+
+    private void showAllApps() {
+        if (grid.getChildCount() == 0) return;
+        grid.getChildAt(0).requestFocus();
+        pageScroll.smoothScrollTo(0, scenePage.getHeight());
+    }
+
+    /** Menu on the remote switches the scene by hand until the next scheduled change. */
+    private void switchScene() {
+        List<Scene> available = new ArrayList<>(Arrays.asList(Scene.EVENING, Scene.MORNING, Scene.DAY));
+        if (morning() == null) available.remove(Scene.MORNING);
+        int index = available.indexOf(currentScene);
+        Scene next = available.get((index + 1) % available.size());
+        sceneOverride = next == Scene.scheduled(preferences) ? null : next;
+        overrideUntil = Scene.nextBoundary(preferences, System.currentTimeMillis());
+        renderScene();
+        focusScene();
+        Toast.makeText(this, "Сцена: " + next.title, Toast.LENGTH_SHORT).show();
+    }
+
+    @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_MENU) {
+            switchScene();
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    private static boolean isInside(View view, View parent) {
+        while (view != null) {
+            if (view == parent) return true;
+            ViewParent next = view.getParent();
+            view = next instanceof View ? (View) next : null;
+        }
+        return false;
+    }
+
+    private static final String[][] SHORTCUTS = {
+            {"youtube", "com.google.android.youtube.tv,com.google.android.youtube,com.liskovsoft.smarttubetv.beta,com.liskovsoft.smarttubetv",
+                    "youtube,smarttube"},
+            {"kinopoisk", "ru.kinopoisk.tv,ru.kinopoisk", "кинопоиск,kinopoisk"},
+            {"zona", "ru.zona.tv,ru.zona.app,ru.zona", "зона,zona"},
+    };
+
+    /** Finds an installed app by package first, then by its visible name. */
+    private ResolveInfo findApp(String packages, String names) {
+        List<ResolveInfo> all = new ArrayList<>();
+        for (String category : new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER}) {
+            all.addAll(getPackageManager().queryIntentActivities(
+                    new Intent(Intent.ACTION_MAIN).addCategory(category), 0));
+        }
+        for (String name : packages.split(",")) {
+            for (ResolveInfo info : all) if (info.activityInfo.packageName.equals(name)) return info;
+        }
+        for (String name : names.split(",")) {
+            for (ResolveInfo info : all) {
+                if (info.loadLabel(getPackageManager()).toString().toLowerCase(new Locale("ru")).contains(name)) return info;
+            }
+        }
+        return null;
+    }
+
+    private SceneView.Card shortcut(String id, String subtitle) {
+        for (String[] entry : SHORTCUTS) {
+            if (!entry[0].equals(id)) continue;
+            ResolveInfo app = findApp(entry[1], entry[2]);
+            if (app == null) return null;
+            return new SceneView.Card(app.loadIcon(getPackageManager()), "Начать",
+                    app.loadLabel(getPackageManager()).toString(), subtitle, () -> launch(app));
+        }
+        return null;
+    }
+
+    private List<SceneView.Card> eveningCards(AnimeProgress anime) {
+        List<SceneView.Card> cards = new ArrayList<>();
+        ResolveInfo animeApp = findApp(AnimeProgress.PACKAGE, "vida anime");
+        if (animeApp != null) {
+            android.graphics.drawable.Drawable icon = animeApp.loadIcon(getPackageManager());
+            cards.add(anime != null
+                    ? new SceneView.Card(icon, "Продолжить", anime.title,
+                            "Аниме · Сезон " + anime.season + " · Серия " + anime.episode, () -> launch(animeApp))
+                    : new SceneView.Card(icon, "Начать", "One Piece", "Открыть с первой серии", () -> launch(animeApp)));
+        }
+        addCard(cards, shortcut("youtube", "Подписки и «Смотреть позже»"));
+        addCard(cards, shortcut("kinopoisk", "Новинки и подборки на вечер"));
+        addCard(cards, shortcut("zona", "Фильмы и сериалы"));
+        return cards;
+    }
+
+    private List<SceneView.Card> dayCards() {
+        List<SceneView.Card> cards = new ArrayList<>();
+        addCard(cards, shortcut("zona", "Фильмы и сериалы"));
+        addCard(cards, shortcut("kinopoisk", "Новинки и подборки"));
+        String[] disk = firstDisk();
+        if (disk != null) {
+            cards.add(new SceneView.Card(null, "Открыть", "Диск", "«" + disk[1] + "» — все файлы и папки",
+                    () -> openUsbLibrary(disk[0])));
+        }
+        addCard(cards, shortcut("youtube", "Подписки и «Смотреть позже»"));
+        return cards;
+    }
+
+    private static void addCard(List<SceneView.Card> cards, SceneView.Card card) {
+        if (card != null) cards.add(card);
+    }
+
+    /** Id and name of the first mounted removable disk, or null. */
+    private String[] firstDisk() {
+        StorageManager storage = getSystemService(StorageManager.class);
+        if (storage == null || Build.VERSION.SDK_INT < 24) return null;
+        for (StorageVolume volume : storage.getStorageVolumes()) {
+            String state = volume.getState();
+            if (!volume.isRemovable() || !(Environment.MEDIA_MOUNTED.equals(state)
+                    || Environment.MEDIA_MOUNTED_READ_ONLY.equals(state))) continue;
+            String id = Build.VERSION.SDK_INT >= 30 ? volume.getMediaStoreVolumeName() : volume.getUuid();
+            return new String[]{id, volume.getDescription(this)};
+        }
+        return null;
+    }
+
+    private String diskName(UsbVideos.Video video) {
+        StorageManager storage = getSystemService(StorageManager.class);
+        if (storage != null && Build.VERSION.SDK_INT >= 24) {
+            for (StorageVolume volume : storage.getStorageVolumes()) {
+                if (!volume.isRemovable()) continue;
+                String id = Build.VERSION.SDK_INT >= 30 ? volume.getMediaStoreVolumeName() : volume.getUuid();
+                if (id != null && UsbVideos.belongsTo(video.uri, id)) return volume.getDescription(this);
+            }
+        }
+        return "USB";
+    }
+
+    private static String withoutExtension(String name) {
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
+
+    private static String folderName(String folder) {
+        String trimmed = folder;
+        while (trimmed.endsWith("/")) trimmed = trimmed.substring(0, trimmed.length() - 1);
+        int slash = trimmed.lastIndexOf('/');
+        String name = slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
+        return name.contains(":") || name.matches("[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}") ? "" : name;
+    }
+
+    /** The morning scene: the last disk video to continue, or the next one in its folder. */
+    private SceneView.Morning morning() {
+        SharedPreferences state = UsbVideos.state(this);
+        String last = state.getString("last", "");
+        int index = -1;
+        for (int i = 0; i < usbVideos.size(); i++) {
+            if (usbVideos.get(i).uri.toString().equals(last)) {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0) return null;
+        UsbVideos.Video current = usbVideos.get(index);
+        if (state.getBoolean("done:" + last, false)) {
+            if (index + 1 >= usbVideos.size() || !usbVideos.get(index + 1).folder.equals(current.folder)) return null;
+            current = usbVideos.get(++index);
+        }
+        UsbVideos.Video playing = current;
+        String key = playing.uri.toString();
+        UsbVideos.Video following = index + 1 < usbVideos.size()
+                && usbVideos.get(index + 1).folder.equals(playing.folder) ? usbVideos.get(index + 1) : null;
+
+        SceneView.Morning data = new SceneView.Morning();
+        data.disk = diskName(playing);
+        String series = folderName(playing.folder);
+        data.series = series.isEmpty() ? withoutExtension(playing.name) : series;
+        data.episode = withoutExtension(playing.name);
+        data.position = state.getInt("position:" + key, 0);
+        data.duration = state.getInt("duration:" + key, 0);
+        data.resume = () -> playUsbVideo(playing);
+        data.next = following == null ? null : () -> playUsbVideo(following);
+        data.tiles = new ArrayList<>();
+        if (following != null) data.tiles.add(diskTile("Дальше", Ui.LILAC, following, state));
+        List<UsbVideos.Video> unfinished = new ArrayList<>();
+        List<UsbVideos.Video> fresh = new ArrayList<>();
+        for (UsbVideos.Video video : usbVideos) {
+            if (video == playing || video == following) continue;
+            String id = video.uri.toString();
+            if (state.getInt("position:" + id, 0) > 0) unfinished.add(video);
+            else if (!state.getBoolean("done:" + id, false) && !state.contains("duration:" + id)) fresh.add(video);
+        }
+        for (UsbVideos.Video video : unfinished) data.tiles.add(diskTile("Недосмотрено", Ui.MUTED, video, state));
+        for (UsbVideos.Video video : fresh) data.tiles.add(diskTile("Новое", 0xFF7FD6A4, video, state));
+        String volume = null;
+        String[] disk = firstDisk();
+        if (disk != null && UsbVideos.belongsTo(playing.uri, disk[0])) volume = disk[0];
+        String libraryVolume = volume;
+        data.allFiles = () -> openUsbLibrary(libraryVolume);
+        return data;
+    }
+
+    private SceneView.Tile diskTile(String kicker, int color, UsbVideos.Video video, SharedPreferences state) {
+        String id = video.uri.toString();
+        int position = state.getInt("position:" + id, 0);
+        int duration = state.getInt("duration:" + id, 0);
+        String meta = position > 0 && duration > position ? "осталось " + minutes(duration - position)
+                : duration > 0 ? minutes(duration) : null;
+        return new SceneView.Tile(kicker, color, withoutExtension(video.name), meta, () -> playUsbVideo(video));
+    }
+
+    private static String minutes(int milliseconds) {
+        int total = Math.max(1, Math.round(milliseconds / 60000f));
+        return total >= 60 ? total / 60 + " ч " + total % 60 + " мин" : total + " мин";
+    }
+
+    /** Optional evening volume cap from the settings; off unless the user turns it on. */
+    private void limitEveningVolume() {
+        int percent = preferences.getInt("eveningVolume", 0);
+        if (percent <= 0 || currentScene != Scene.EVENING) return;
+        android.media.AudioManager audio = getSystemService(android.media.AudioManager.class);
+        if (audio == null) return;
+        int cap = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC) * percent / 100;
+        if (audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) > cap) {
+            try {
+                audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, cap, 0);
+            } catch (SecurityException doNotDisturb) {
+                // Android refuses volume changes while Do Not Disturb is on.
+            }
+        }
     }
 
     private void showUsbVideos(List<UsbVideos.Video> videos) {
@@ -516,14 +732,12 @@ public final class MainActivity extends Activity {
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus && grid != null && !apps.isEmpty()) {
-            grid.getChildAt(0).requestFocusFromTouch();
-            appScroll.scrollTo(0, 0);
-        }
+        if (hasFocus && (getCurrentFocus() == null || !isInside(getCurrentFocus(), surface))) focusScene();
     }
 
     @Override protected void onPause() {
         dateHandler.removeCallbacks(updateDate);
+        video.pause();
         super.onPause();
     }
 
@@ -563,8 +777,8 @@ public final class MainActivity extends Activity {
 
     private void renderApps() {
         grid.removeAllViews();
-        int available = getResources().getDisplayMetrics().widthPixels - dp(76);
-        int spacing = dp(12);
+        int available = getResources().getDisplayMetrics().widthPixels - ui.px(112);
+        int spacing = ui.px(16);
         int desired = dp(new int[]{136, 170, 210}[tileSize]);
         int columns = Math.max(2, (available + spacing) / (desired + spacing));
         grid.setColumnCount(columns);
@@ -611,14 +825,8 @@ public final class MainActivity extends Activity {
             column += span;
         }
         if (apps.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText("Приложения скрыты или недоступны. Откройте настройки.");
-            empty.setTextColor(textColor());
+            TextView empty = ui.text("Приложения скрыты или недоступны. Откройте настройки.", 18, Ui.REGULAR, Ui.MUTED);
             grid.addView(empty);
-        } else {
-            View first = grid.getChildAt(0);
-            first.requestFocusFromTouch();
-            appScroll.post(() -> appScroll.scrollTo(0, 0));
         }
     }
 
@@ -678,7 +886,7 @@ public final class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Настройки лаунчера")
                 .setItems(new String[]{"Размер плиток", "Фон", "Скрытые приложения",
                         "Домашний экран", "Настройки проектора", "Изображения на плитках",
-                        "Прозрачность белого фона", "Тема оформления", "Отладка ADB"}, (dialog, which) -> {
+                        "Прозрачность белого фона", "Расписание сцен", "Громкость вечером", "Отладка ADB"}, (dialog, which) -> {
                     switch (which) {
                         case 0:
                             new AlertDialog.Builder(this).setTitle("Размер плиток")
@@ -714,26 +922,26 @@ public final class MainActivity extends Activity {
                                                 picker.dismiss();
                                             }).show();
                             break;
-                        case 7:
-                            new AlertDialog.Builder(this).setTitle("Тема оформления")
-                                    .setSingleChoiceItems(new String[]{"Тёмная", "Светлая",
-                                                    "Автоматически · светлая с 07:00 до 19:00"},
-                                            preferences.getInt("themeMode", 0), (picker, mode) -> {
-                                                preferences.edit().putInt("themeMode", mode).apply();
+                        case 7: showSceneSchedule(); break;
+                        case 8:
+                            int[] levels = {0, 30, 50};
+                            int current = Arrays.binarySearch(levels, preferences.getInt("eveningVolume", 0));
+                            new AlertDialog.Builder(this).setTitle("Громкость вечером")
+                                    .setSingleChoiceItems(new String[]{"Не ограничивать", "Не выше 30%", "Не выше 50%"},
+                                            Math.max(0, current), (picker, level) -> {
+                                                preferences.edit().putInt("eveningVolume", levels[level]).apply();
+                                                limitEveningVolume();
                                                 picker.dismiss();
-                                                recreate();
                                             }).show();
                             break;
-                        case 8: showAdbSettings(); break;
+                        case 9: showAdbSettings(); break;
                     }
                 }).show();
     }
 
+    /** The scene design is dark at every hour; the light theme was removed with it. */
     private boolean shouldUseDarkTheme() {
-        int mode = preferences.getInt("themeMode", 0);
-        if (mode != 2) return mode == 0;
-        int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
-        return hour < 7 || hour >= 19;
+        return true;
     }
 
     private int textColor() {
@@ -765,11 +973,38 @@ public final class MainActivity extends Activity {
                 }).show();
     }
 
+    private void showSceneSchedule() {
+        String[] keys = {Scene.MORNING_START, Scene.DAY_START, Scene.EVENING_START, Scene.EVENING_END};
+        int[] hours = {Scene.morningStart(preferences), Scene.dayStart(preferences),
+                Scene.eveningStart(preferences), Scene.eveningEnd(preferences)};
+        String[] names = {"Утро с", "День с", "Вечер с", "Вечер до"};
+        String[] rows = new String[keys.length];
+        for (int i = 0; i < keys.length; i++) rows[i] = String.format(Locale.ROOT, "%s %02d:00", names[i], hours[i]);
+        new AlertDialog.Builder(this).setTitle("Расписание сцен")
+                .setItems(rows, (dialog, which) -> {
+                    String[] choices = new String[24];
+                    for (int hour = 0; hour < 24; hour++) choices[hour] = String.format(Locale.ROOT, "%02d:00", hour);
+                    new AlertDialog.Builder(this).setTitle(names[which])
+                            .setSingleChoiceItems(choices, hours[which], (picker, hour) -> {
+                                preferences.edit().putInt(keys[which], hour).apply();
+                                picker.dismiss();
+                                sceneOverride = null;
+                                renderScene();
+                                showSceneSchedule();
+                            }).show();
+                })
+                .setNegativeButton("Закрыть", null).show();
+    }
+
     private void chooseBackground() {
         new AlertDialog.Builder(this).setTitle("Фон")
-                .setItems(new String[]{"Графитовый", "Тёмно-синий", "Тёмно-зелёный", "Своё изображение"},
+                .setItems(new String[]{"Анимация «Снежная ночь»", "Ночной", "Тёмно-синий", "Тёмно-зелёный",
+                                "Своё изображение"},
                         (dialog, which) -> {
-                            if (which == 3) {
+                            if (which == 0) {
+                                preferences.edit().putInt("backgroundMode", 0).apply();
+                                applyBackground();
+                            } else if (which == 4) {
                                 Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                                         .addCategory(Intent.CATEGORY_OPENABLE).setType("image/*");
                                 try {
@@ -779,25 +1014,26 @@ public final class MainActivity extends Activity {
                                             Toast.LENGTH_LONG).show();
                                 }
                             } else {
-                                int color = new int[]{background, 0xff14243a, 0xff193129}[which];
+                                int color = new int[]{Ui.NIGHT, 0xff14243a, 0xff193129}[which - 1];
                                 preferences.edit().putInt("backgroundColor", color)
-                                        .putBoolean("useWallpaper", false).apply();
+                                        .putInt("backgroundMode", 1).apply();
                                 applyBackground();
                             }
                         }).show();
     }
 
+    /** Background mode: 0 the looping video from the design, 1 a plain colour, 2 the user's image. */
     private void applyBackground() {
-                int color = preferences.getInt("backgroundColor", background);
-        if (!darkTheme) {
-            color = Color.rgb(224 + Color.red(color) / 10,
-                    224 + Color.green(color) / 10, 224 + Color.blue(color) / 10);
-        }
-        surface.setBackgroundColor(color);
+        int mode = preferences.getInt("backgroundMode",
+                preferences.getBoolean("useWallpaper", false) ? 2 : 0);
+        surface.setBackgroundColor(mode == 1 ? preferences.getInt("backgroundColor", Ui.NIGHT) : Ui.NIGHT);
         wallpaper.setImageDrawable(null);
-        if (preferences.getBoolean("useWallpaper", false)) {
+        if (mode == 2) {
             wallpaper.setImageBitmap(BitmapFactory.decodeFile(new File(getFilesDir(), "wallpaper.jpg").getPath()));
         }
+        video.setVisibility(mode == 0 ? View.VISIBLE : View.GONE);
+        if (mode == 0) video.play();
+        else video.release();
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -841,7 +1077,7 @@ public final class MainActivity extends Activity {
                 if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 90, output)) throw new IOException("Cannot save image");
             }
             if (!temporary.renameTo(new File(getFilesDir(), "wallpaper.jpg"))) throw new IOException("Cannot replace image");
-            preferences.edit().putBoolean("useWallpaper", true).apply();
+            preferences.edit().putBoolean("useWallpaper", true).putInt("backgroundMode", 2).apply();
             applyBackground();
         } catch (IOException | SecurityException failure) {
             Toast.makeText(this, "Не удалось открыть изображение. Выберите другой файл.",
@@ -924,7 +1160,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (!apps.isEmpty()) grid.getChildAt(0).requestFocus();
+        focusScene();
     }
 
     private int dp(int value) {
@@ -933,7 +1169,7 @@ public final class MainActivity extends Activity {
 
     private View createTile(ResolveInfo app) {
         FrameLayout tile = new FrameLayout(this);
-        tile.setBackground(shape(darkTheme ? Color.rgb(39, 44, 53) : 0xfff5f6f8));
+        tile.setBackground(shape(Ui.CARD));
         tile.setClipToOutline(true);
         tile.setContentDescription(app.loadLabel(getPackageManager()));
         android.graphics.drawable.Drawable iconDrawable = app.loadIcon(getPackageManager());
@@ -977,8 +1213,9 @@ public final class MainActivity extends Activity {
                 content.addView(icon, new LinearLayout.LayoutParams(iconSize, iconSize));
             TextView label = new TextView(this);
             label.setText(app.loadLabel(getPackageManager()));
-            label.setTextColor(textColor());
-            label.setTextSize(15);
+            label.setTextColor(Ui.INK);
+            label.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, ui.px(16));
+            label.setTypeface(ui.font(Ui.BOLD));
             label.setGravity(Gravity.CENTER);
             label.setSingleLine(true);
             label.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -988,7 +1225,7 @@ public final class MainActivity extends Activity {
         }
         android.graphics.drawable.StateListDrawable states = new android.graphics.drawable.StateListDrawable();
         GradientDrawable focused = shape(Color.TRANSPARENT);
-        focused.setStroke(dp(3), accent);
+        focused.setStroke(ui.px(3), accent);
         states.addState(new int[]{android.R.attr.state_focused}, focused);
         states.addState(new int[]{android.R.attr.state_pressed}, focused);
         states.addState(new int[]{}, new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
@@ -1059,7 +1296,7 @@ public final class MainActivity extends Activity {
     private GradientDrawable shape(int color) {
         GradientDrawable drawable = new GradientDrawable();
         drawable.setColor(color);
-        drawable.setCornerRadius(dp(16));
+        drawable.setCornerRadius(ui.px(16));
         return drawable;
     }
 }
